@@ -1,0 +1,15 @@
+# Secrets must never be baked into an image layer; they are provided at run time.
+.env
+.env.*
+
+.git
+.github
+node_modules
+npm-debug.log*
+coverage
+public
+tests
+*.md
+Dockerfile
+docker-compose.yml
+smoketest.sh

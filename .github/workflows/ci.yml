@@ -1,38 +1,50 @@
-
- 
-
-# This workflow will do a clean installation of node dependencies, cache/restore them, build the source code and run tests across different versions of node
-# For more information see: https://help.github.com/actions/language-and-framework-guides/using-nodejs-with-github-actions
-
-name: Node.js CI
+name: CI and deploy
 
 on:
   push:
-    branches: [ main ]
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
 
 jobs:
-  build:
-
+  test:
     runs-on: ubuntu-latest
-
-    strategy:
-      matrix:
-        node-version: [16.x]
-   
     steps:
-    - uses: actions/checkout@v2
-    - name: Use Node.js ${{ matrix.node-version }}
-      uses: appleboy/ssh-action@master
-      with:
-        host: ${{ secrets.AWS_PROD_HOST }}
-        username: ${{ secrets.AWS_USERNAME }}
-        key: ${{ secrets.AWS_PROD_PEM }}
-        port: 22
-        script: |
-          whoami
-          cd /home/ubuntu/line-english-teacher
-          sudo git checkout main
-          sudo git pull
-          sudo chmod +x smoketest.sh
-          sudo sh smoketest.sh
-          sudo git checkout -- .
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: 22
+          cache: npm
+      - name: Install ffmpeg
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+      - run: npm ci
+      - run: npm run lint
+      - run: npm test
+      - name: Check runtime dependencies for known vulnerabilities
+        run: npm audit --omit=dev --audit-level=high
+
+  deploy:
+    needs: test
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    concurrency: deploy-production
+    steps:
+      - name: Deploy over SSH
+        # Pinned to a commit: this third-party action receives the SSH key.
+        uses: appleboy/ssh-action@0ff4204d59e8e51228ff73bce53f80d53301dee2 # v1.2.5
+        with:
+          host: ${{ secrets.AWS_PROD_HOST }}
+          username: ${{ secrets.AWS_USERNAME }}
+          key: ${{ secrets.AWS_PROD_PEM }}
+          port: 22
+          script: |
+            set -e
+            cd /home/ubuntu/line-english-teacher
+            sudo git checkout main
+            sudo git pull --ff-only
+            sudo sh smoketest.sh
+            sudo git checkout -- .
