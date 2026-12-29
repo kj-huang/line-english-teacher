@@ -1,28 +1,27 @@
-#!/bin/bash
+#!/bin/sh
+# Rebuilds and restarts the container, then checks that it answers.
+set -eu
 
-# Build and run the Docker container with Docker Compose
-sudo docker-compose down
-docker-compose build --no-cache
-sudo docker-compose -f "docker-compose.yml" up -d
+HEALTH_URL="http://localhost:3000/health"
+MAX_ATTEMPTS=30
 
+docker-compose down
+docker-compose build --no-cache --pull
+docker-compose up -d
 
-#remove stopped container
-sudo docker container prune
+attempt=1
+until curl --fail --silent --show-error --max-time 5 "$HEALTH_URL" > /dev/null; do
+  if [ "$attempt" -ge "$MAX_ATTEMPTS" ]; then
+    echo "Smoke test failed"
+    docker-compose logs --tail 50 || true
+    docker-compose down
+    exit 1
+  fi
+  attempt=$((attempt + 1))
+  sleep 2
+done
 
-#removing only dangling images:
-sudo docker rmi $(docker images --filter "dangling=true" -q --no-trunc)
+echo "Smoke test passed"
 
-# Wait for the container to start
-sleep 5
-
-# Run the smoke test
-curl http://localhost:3000/health
-
-# Check the exit code of the curl command
-if [ $? -eq 0 ]; then
-  echo "Smoke test passed"
-else
-  echo "Smoke test failed"
-  docker-compose down
-  exit 1
-fi
+# Remove dangling images left behind by the rebuild.
+docker image prune -f

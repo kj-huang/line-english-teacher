@@ -1,49 +1,85 @@
 # Line English Teacher
-This is a document for setting up the project environment for the LINE chatbot that uses OpenAI to respond to user queries.
+
+A LINE chatbot that helps you practise spoken English. Send it a voice message and it will:
+
+1. transcribe what you said (OpenAI Whisper),
+2. correct and improve the sentence (OpenAI chat model),
+3. reply with the original and improved text, plus a spoken version of the improved sentence.
 
 ## Prerequisites
-Before getting started, make sure you have the following:
 
-- A GitHub account
-- Docker installed on your localhost
-- Node.js installed on your localhost
-- LINE developer account API keys
-- OpenAI API key
-- AWS instance with Docker and Git installed
+- Node.js 22 or newer
+- ffmpeg (which includes ffprobe) on the `PATH`
+- A LINE Messaging API channel (channel secret and channel access token)
+- An OpenAI API key
+- A public **HTTPS** URL for the server (LINE only delivers webhooks to, and plays audio from, HTTPS)
+- For deployment: a host with Docker, docker-compose and Git
 
-### Step 1: Set up .env file
-Create a new file called `.env` in the project directory.
+## Configuration
 
-Add the following environment variables to the `.env` file:
+Create a `.env` file in the project directory. It is ignored by Git and by the Docker build, so it never ends up in the repository or in an image.
+
 ```
-LINE_BOT_CHANNEL_ID="" #LINE Bot Channel ID
-LINE_CHANNEL_ACCESS_TOKEN="" #LINE Channel Access Token
-LINE_CHANNEL_SECRET="" #LINE Channel Secret
-MY_ACCOUNT="" #Your LINE account ID
-OPENAI_API_KEY="" #OpenAI API key
-WEB_HOST="" #Web host URL, used for Line get audio file
+LINE_CHANNEL_ACCESS_TOKEN="" # LINE channel access token
+LINE_CHANNEL_SECRET=""       # LINE channel secret, used to verify webhook signatures
+OPENAI_API_KEY=""            # OpenAI API key
+WEB_HOST=""                  # Public HTTPS URL of this server, e.g. https://bot.example.com
+MY_ACCOUNT=""                # Optional: your LINE user ID, exempt from the daily limit
 ```
 
-### Step 2: Install dependencies
-Navigate to the project directory
-Install the Node.js dependencies: npm install
+The server refuses to start when one of the first four is missing.
 
-### Step 3: Install ffmpeg
-Install ffmpeg using your operating system's package manager. For example, on Ubuntu, run `sudo apt install ffmpeg`
+Optional settings:
 
-### Step 4: Set up LINE API keys
-Go to the LINE Developers Console.
-Create a new LINE Messaging API channel
+| Variable | Default | Meaning |
+| --- | --- | --- |
+| `PORT` | `3000` | Port to listen on |
+| `DAILY_REQUEST_LIMIT` | `1` | Voice messages each user may send per day |
+| `MAX_AUDIO_SECONDS` | `300` | Longest recording that is accepted |
+| `MAX_AUDIO_BYTES` | `20971520` | Largest recording that is downloaded |
+| `AUDIO_TTL_SECONDS` | `600` | How long a spoken reply stays downloadable |
+| `OPENAI_CHAT_MODEL` | `gpt-3.5-turbo` | Model that corrects the sentence |
+| `OPENAI_TRANSCRIBE_MODEL` | `whisper-1` | Model that transcribes the recording |
 
-Copy the `CHANNEL_SECRET` and `CHANNEL_ACCESS_TOKEN` values and add them to the `.env` file
-### Step 5: Set up OpenAI API key
-Go to the OpenAI API page and create a new API key.
+## Run locally
 
-Copy the API key and add it to the `.env` file
+```
+npm install
+npm run dev     # restarts on changes
+npm start       # plain node
+```
 
-### Step 6: Set up AWS instance
-Set up an AWS instance with Docker and Git installed
-Set up GitHub secrets for the AWS instance in GitHub Action:
+On Ubuntu, install ffmpeg with `sudo apt install ffmpeg`.
+
+## Tests
+
+```
+npm test        # unit and HTTP tests (the ffmpeg tests are skipped when ffmpeg is missing)
+npm run lint
+```
+
+## Run with Docker
+
+The compose file expects the `.env` file next to it and an existing Docker network called `shared_network` (create it once with `docker network create shared_network`).
+
+```
+docker-compose up -d --build
+curl http://localhost:3000/health
+```
+
+`smoketest.sh` does the same and fails when the server does not come up.
+
+The container runs as an unprivileged user on a read-only file system. `.env` is mounted into it read-only, so the file must be readable by uid 1000 (`chmod 644 .env`).
+
+## Set up the LINE webhook
+
+1. In the [LINE Developers Console](https://developers.line.biz/console/), create a Messaging API channel and copy the channel secret and channel access token into `.env`.
+2. Set the webhook URL to `https://<your-host>/webhook` and enable "Use webhook".
+3. Add the bot as a friend and send it a voice message.
+
+## Deployment
+
+Pushing to `main` runs the tests and then deploys over SSH (`.github/workflows/ci.yml`). The workflow needs these repository secrets:
 
 ```
 AWS_PROD_HOST: the public DNS of your AWS instance
@@ -51,22 +87,11 @@ AWS_USERNAME: the username used to log in to your AWS instance (usually ubuntu)
 AWS_PROD_PEM: the contents of your AWS key pair file
 ```
 
-### Step 7: Set up the container
-Navigate to the project directory
-Build the Docker image: `docker build -t <image-name> .`
-Run the Docker container: `docker run -p 80:80 -d --name <container-name> <image-name>`
+The instance needs a clone of this repository in `/home/ubuntu/line-english-teacher` containing the `.env` file.
 
+## Security notes
 
-### Step 8: Set up LINE API webhook
-Go to the LINE Developers Console
-Click on the channel you created earlier
-Set the webhook URL to http://<your-aws-public-dns>/webhook
-
-
-### Step 9: Test your LINE bot!
-Open your LINE account, add your LINE bot as a friend
-
-Send a message to your bot and verify that it responds correctly
-
-## Conclusion
-Congratulations! You have set up a LINE chatbot that uses OpenAI to respond to user queries.
+- `/webhook` only accepts requests carrying a valid `X-Line-Signature`, so only LINE can trigger transcriptions and replies.
+- Spoken replies are served from `/public/<random name>.mp3`. The name is unguessable and the file is deleted after `AUDIO_TTL_SECONDS`.
+- Each LINE user is limited to `DAILY_REQUEST_LIMIT` voice messages per day. The counter lives in memory and resets when the server restarts.
+- Put the server behind a TLS-terminating reverse proxy; it speaks plain HTTP itself.

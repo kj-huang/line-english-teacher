@@ -1,4 +1,4 @@
-version: "3"
+version: "3.7"
 
 services:
   node:
@@ -6,17 +6,23 @@ services:
     image: demo-line-teacher
     container_name: demo-line-teacher
     restart: unless-stopped
+    init: true
     ports:
       - "3000:3000"
     volumes:
-      - collected_static:/app/public/
-    command: npm start
+      # Secrets are read at run time and are not part of the image.
+      # The file must be readable by the container's "node" user (uid 1000).
+      - ./.env:/app/.env:ro
+    # The server only writes short-lived audio files, and only to /tmp.
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
     networks:
       - shared_network
-
-
-volumes:
-  collected_static:
 
 networks:
   shared_network:

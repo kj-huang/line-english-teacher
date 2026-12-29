@@ -1,200 +1,104 @@
-require("dotenv").config();
-const express = require("express");
-const path = require("path");
-const cookieParser = require("cookie-parser");
-const logger = require("morgan");
-const session = require("express-session");
-const bodyParser = require("body-parser");
-const app = express();
-const fs = require("fs");
-const { Configuration, OpenAIApi } = require("openai");
-const { spawn } = require("child_process");
-const gtts = require("node-gtts")("en");
-const { getAudioDurationInSeconds } = require("get-audio-duration");
-const { RateLimiterMemory } = require("rate-limiter-flexible");
+'use strict';
 
-const configuration = new Configuration({
-  apiKey: process.env.OPENAI_API_KEY,
-});
+const http = require('node:http');
+const express = require('express');
+const helmet = require('helmet');
+const morgan = require('morgan');
 
-const openai = new OpenAIApi(configuration);
+const { verifyLineSignature } = require('./src/lineSignature');
 
-const { LineClient } = require("messaging-api-line");
+// LINE webhook payloads are a few kilobytes of JSON.
+const WEBHOOK_BODY_LIMIT = '1mb';
 
-// get accessToken and channelSecret from LINE developers website
-const client = new LineClient({
-  accessToken: process.env.LINE_CHANNEL_ACCESS_TOKEN,
-  channelSecret: process.env.LINE_CHANNEL_SECRET,
-});
+/**
+ * Builds the Express application.
+ *
+ * @param {object} deps
+ * @param {string} deps.channelSecret  LINE channel secret used to verify webhooks.
+ * @param {(event: object) => Promise<void>} deps.handleEvent  Handles one webhook event.
+ * @param {import('./src/audioStore').AudioStore} deps.audioStore  Audio replies to serve.
+ * @param {string|false} [deps.requestLogFormat]  morgan format, or false to disable.
+ */
+function createApp({ channelSecret, handleEvent, audioStore, requestLogFormat = false, logger = console }) {
+  const app = express();
 
-app.use(
-  session({
-    secret: "123",
-    resave: true,
-    saveUninitialized: true,
-    cookie: {
-      maxAge: 86400000 * 30,
-    },
-  })
-);
-
-app.use(logger("dev"));
-app.use(express.json({ limit: "30mb" }));
-app.use(express.urlencoded({ extended: true, limit: "30mb" }));
-app.use(cookieParser());
-app.use("/public", express.static(path.join(__dirname, "public")));
-app.use(bodyParser.json());
-app.use(bodyParser.urlencoded({ extended: true }));
-
-// Create a rate limiter object with a memory store
-const limiter = new RateLimiterMemory({
-  points: 1, // allow 1 point
-  duration: 86400, // per day (in seconds)
-});
-
-app.get("/", async function (req, res) {
-  res.send("Live");
-});
-
-// This function is used to return 'OK' to the client when a GET request is sent to the '/health' endpoint.
-
-app.get("/health", async function (req, res) {
-  res.send("OK");
-});
-
-//POST webhook callback
-app.post("/webhook", async function (req, res) {
-  const { events } = req.body;
-
-  //webhook verification event without source
-  if (events.length === 0) {
-    return res.sendStatus(200);
+  app.disable('x-powered-by');
+  // The audio replies are fetched by LINE's servers and apps, i.e. cross-origin.
+  app.use(helmet({ crossOriginResourcePolicy: { policy: 'cross-origin' } }));
+  if (requestLogFormat) {
+    app.use(morgan(requestLogFormat));
   }
 
-  let lineID = events[0].source.userId;
-  const allowed = await isAllowed(lineID);
-
-  if (!allowed) {
-    console.log(`Line ID ${lineID} is not allowed at this time.`);
-    await client.reply(events[0].replyToken, [
-      client.createText(`Line ID ${lineID} is not allowed at this time.`),
-    ]);
-
-    return res.sendStatus(200);
-  } else {
-    if (events && events.length > 0) {
-      try {
-        await client
-          .retrieveMessageContent(events[0].message.id)
-          .then(async (buffer) => {
-            const buff = Buffer.from(buffer, "base64");
-            fs.writeFileSync("test.aac", buff);
-            await transcribe("test.aac", lineID);
-          });
-      } catch (error) {
-        console.error("Error retrieving message content:", error);
-      }
-    }
-
-    return res.sendStatus(200);
-  }
-});
-
-async function transcribe(filename, lineID) {
-  try {
-    const inputFile = fs.createReadStream(filename);
-    const outputPath = filename.replace('.aac', '.mp3');
-    const outputStream = fs.createWriteStream(outputPath);
-    const convertion = spawn("ffmpeg", ["-i", "pipe:0", "-f", "mp3", "pipe:1"]);
-    inputFile.pipe(convertion.stdin);
-    convertion.stdout.pipe(outputStream);
-
-    convertion.on('close', async (code) => {
-      try {
-        let y = fs.createReadStream('./test.mp3');
-        const result = await openai.createTranscription(y, 'whisper-1');
-        console.log(result.data.text);
-
-        let improvement = await chatCorrector(result.data.text);
-        let beautify = `Origin: ${result.data.text} \n\nImprovement: ${improvement}`;
-        await client.pushText(lineID, beautify);
-        await sendVoiceMessage(improvement, lineID);
-      } catch (error) {
-        console.error("Error during transcription process:", error);
-      }
-    });
-  } catch (error) {
-    console.error("Error in transcribe function:", error);
-  }
-}
-
-async function chatCorrector(input) {
-  try {
-    const completion = await openai.createChatCompletion({
-      model: "gpt-3.5-turbo",
-      temperature: 0.8,
-      messages: [
-        {
-          role: "system",
-          content: "You are an English teacher and language corrector.",
-        },
-        {
-          role: "user",
-          content: `Please correct and improve the following sentence:\n\n${input}`,
-        },
-      ],
-    });
-
-    const correctedText = completion.data.choices[0]?.message?.content?.trim();
-    console.log(correctedText);
-
-    return correctedText || "Error: Unable to get a correction.";
-  } catch (error) {
-    console.error("Error correcting sentence:", error);
-    return "An error occurred while trying to correct the sentence.";
-  }
-}
-async function sendVoiceMessage(text, lineID) {
-  const filepath = path.join(__dirname + "/public/", "return.wav");
-  console.log(filepath);
-  gtts.save(filepath, text, function () {
-    getAudioDurationInSeconds(filepath).then(async (duration) => {
-      await client.pushAudio(lineID, {
-        originalContentUrl: process.env.WEB_HOST + "/public/return.wav",
-        duration: duration * 1000,
-      });
-    });
+  app.get('/', (req, res) => {
+    res.send('Live');
   });
-}
 
-// catch 404 and forward to error handler
-app.use(function (req, res, next) {
-  next(createError(404));
-});
+  app.get('/health', (req, res) => {
+    res.send('OK');
+  });
 
-// error handler
-app.use(function (err, req, res, next) {
-  // set locals, only providing error in development
-  res.locals.message = err.message;
-  res.locals.error = req.app.get("env") === "development" ? err : {};
-});
-
-// Function that checks if a Line ID is allowed
-async function isAllowed(lineID) {
-  if (lineID === process.env.MY_ACCOUNT) {
-    return true;
-  }
-
-  try {
-    await limiter.consume(lineID);
-    return true;
-  } catch (err) {
-    if (err instanceof Error && err.message === 'Too many requests') {
-      return false;
+  // Audio replies, addressed by an unguessable name that expires.
+  app.get('/public/:file', (req, res, next) => {
+    const { file } = req.params;
+    if (!audioStore.has(file)) {
+      return next();
     }
-    console.error("Unexpected error in rate limiter:", err);
-    return false; // Gracefully deny access on unexpected errors
-  }
+    return res.sendFile(
+      file,
+      {
+        root: audioStore.dir,
+        dotfiles: 'deny',
+        headers: { 'Content-Type': 'audio/mpeg', 'Cache-Control': 'private, max-age=0' },
+      },
+      (err) => {
+        if (err && !res.headersSent) {
+          next();
+        }
+      },
+    );
+  });
+
+  app.post(
+    '/webhook',
+    express.raw({ type: () => true, limit: WEBHOOK_BODY_LIMIT }),
+    verifyLineSignature(channelSecret),
+    (req, res) => {
+      const events = Array.isArray(req.body?.events) ? req.body.events : [];
+
+      // Acknowledge straight away, as LINE asks, then do the slow work.
+      res.sendStatus(200);
+
+      (async () => {
+        for (const event of events) {
+          try {
+            await handleEvent(event);
+          } catch (err) {
+            logger.error('Unhandled error while processing a webhook event:', err);
+          }
+        }
+      })();
+    },
+  );
+
+  app.use((req, res) => {
+    res.status(404).json({ error: 'Not Found' });
+  });
+
+  // eslint-disable-next-line no-unused-vars -- Express needs all four arguments.
+  app.use((err, req, res, next) => {
+    const status = Number.isInteger(err.status) && err.status >= 400 && err.status < 600 ? err.status : 500;
+    if (status >= 500) {
+      logger.error(err);
+    }
+    if (res.headersSent) {
+      res.destroy();
+      return;
+    }
+    // Never expose error details to the client.
+    res.status(status).json({ error: http.STATUS_CODES[status] || 'Error' });
+  });
+
+  return app;
 }
 
-module.exports = app;
+module.exports = { createApp };
